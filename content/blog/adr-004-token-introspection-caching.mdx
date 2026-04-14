@@ -1,0 +1,148 @@
+---
+title: "ADR-004: Token Introspection Endpoint vs. Distributed JWT Validation"
+number: "ADR-004"
+status: "ACCEPTED"
+date: "2023-05-22"
+deciders: "Platform team"
+context: "Microservices need to validate bearer tokens on every request — choice between network-bound introspection and local JWKS-based validation affects latency, throughput, and token revocation semantics"
+decision: "Use distributed JWT validation (local JWKS verification) as the primary path, with token introspection as a second gate only for sensitive operations."
+tradeoffAccepted: "Revoked tokens remain valid until expiry (max 5 minutes) for standard operations. Introspection latency hit accepted only for sensitive operations."
+---
+
+## Status
+
+**ACCEPTED** — implemented May 2023. Revocation window of 5 minutes explicitly documented in API consumer contracts.
+
+---
+
+## Context
+
+Every microservice behind the API gateway receives a bearer token on each request. That token must be validated. Two approaches exist:
+
+**Token introspection:** Call the Keycloak introspection endpoint (`/realms/{realm}/protocol/openid-connect/token/introspect`) on each request. The response confirms the token is currently active. This is network-bound — at 2,000 req/s, this is 2,000 outbound HTTP calls per second to Keycloak.
+
+**Distributed JWT validation:** Download the realm's JWKS (JSON Web Key Set) once, cache it locally, and verify the token's signature locally on each request. No network call per request. But: a revoked token with a valid signature continues to pass validation until it expires.
+
+This is a fundamental OAuth2 trade-off. The specification does not prescribe a solution — it presents the trade-off.
+
+---
+
+## The Revocation Window Problem
+
+If a token is revoked (user logs out, admin force-expires a session) at T=0, and the token has 4 minutes of remaining validity:
+
+- **Introspection path:** Token is rejected immediately at T=0.
+- **Distributed JWT path:** Token is accepted until T=4min.
+
+The question is not "which is better?" The question is: "For which operations does a 4-minute revocation window represent an unacceptable risk?"
+
+For most read operations and low-sensitivity writes, the answer is: it is acceptable. The cost (2,000 extra network calls/second to Keycloak) is not.
+
+For sensitive operations (privilege escalation, payment authorisation, data export), the answer is: it is not acceptable.
+
+---
+
+## Decision
+
+**Primary path: Distributed JWT validation** with JWKS cached locally (5-minute refresh interval).
+
+**Second gate for sensitive operations: Token introspection.** Sensitive API endpoints — defined in a shared enum maintained by the API gateway team — call the introspection endpoint in addition to local signature validation.
+
+Access tokens are issued with a 5-minute lifespan. The maximum revocation window for the primary path equals the access token lifespan. This is documented in API consumer contracts as "best-effort revocation with up to 5-minute propagation delay."
+
+---
+
+## Consequences
+
+**Positive:**
+- Validation latency for standard operations: < 1ms (local JWKS verification, no network)
+- Introspection endpoint traffic reduced by ~95% — only sensitive operations call it
+- Keycloak is not in the hot path for every API request — horizontal scaling of Keycloak does not need to track API request volume
+- Token validation survives Keycloak transient downtime (cached JWKS is valid until expiry)
+
+**Negative:**
+- Revocation window of up to 5 minutes for standard operations
+- Two-path complexity: engineers building new endpoints must classify them as standard or sensitive
+- JWKS cache refresh adds a 5-minute lag for key rotation events (mitigated by supporting multiple active keys during rotation)
+
+**Risks accepted:**
+- A user whose token is force-revoked (e.g., security incident) retains access to non-sensitive resources for up to 5 minutes. Mitigated by: (a) sensitive resources use introspection; (b) 5-minute access token lifespan limits the window; (c) security incident response playbook includes force-expiring sessions AND notifying downstream services.
+
+---
+
+## JWKS Cache Implementation
+
+The JWKS cache uses a stale-while-revalidate pattern:
+
+1. On first request: fetch JWKS synchronously, cache with 5-minute TTL
+2. On subsequent requests: validate against cached JWKS (< 1ms)
+3. At TTL expiry: serve from stale cache while refreshing in background (no latency hit for the triggering request)
+4. On cache miss after max-stale: block on synchronous refresh (rare — only after cache cold start)
+
+Key rotation: Keycloak supports multiple active signing keys. During rotation, both the old and new keys are valid. The JWKS endpoint returns both. The local validator tries all active keys — rotation is transparent to consumers.
+
+---
+
+## Sensitive Operations Classification
+
+Sensitive operations are defined in a shared library: `auth-gateway-contracts`:
+
+```java
+public enum SensitiveOperation {
+    PAYMENT_AUTHORISE,
+    DATA_EXPORT_INITIATE,
+    ROLE_ESCALATE,
+    ADMIN_IMPERSONATE,
+    // New entries require security team review
+}
+```
+
+Any new sensitive operation requires a PR to `auth-gateway-contracts` with security team approval. This prevents scope creep where "sensitive" becomes the default and the performance benefit disappears.
+
+---
+
+## Alternatives Considered
+
+<TradeoffTable
+  title="Token Validation Strategy"
+  options={[
+    {
+      option: "Distributed JWT validation + introspection for sensitive ops",
+      pros: [
+        "< 1ms validation for 95% of requests",
+        "Keycloak not in hot path for standard traffic",
+        "Survives Keycloak transient downtime"
+      ],
+      cons: [
+        "5-minute revocation window for standard operations",
+        "Two-path complexity"
+      ],
+      status: "chosen",
+      rationale: "Revocation window is acceptable for non-sensitive ops. Introspection overhead is acceptable for the < 5% of sensitive ops."
+    },
+    {
+      option: "Token introspection for all requests",
+      pros: ["Immediate revocation for all operations"],
+      cons: [
+        "2,000 HTTP calls/second to Keycloak at peak load",
+        "Keycloak becomes a synchronous dependency in every request path",
+        "Single Keycloak availability event affects all API traffic"
+      ],
+      status: "rejected",
+      rationale: "At 2,000 req/s, introspection overhead makes Keycloak a bottleneck and SPOF for the entire API surface."
+    },
+    {
+      option: "Distributed JWT validation only",
+      pros: ["Simplest implementation", "< 1ms for all operations"],
+      cons: ["No immediate revocation for any operation"],
+      status: "rejected",
+      rationale: "Sensitive operations (payment authorisation) require immediate revocation. Cannot accept 5-minute window for payment flows."
+    }
+  ]}
+/>
+
+---
+
+## Review Date
+
+**May 2025** — Review if the sensitive operations list grows to > 20% of total API traffic. At that threshold, the performance benefit of distributed validation diminishes and a unified introspection path may be simpler to maintain. Also review if access token lifespan is reduced below 5 minutes — a shorter lifespan reduces the revocation window and may make full introspection viable.

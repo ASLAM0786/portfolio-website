@@ -1,0 +1,114 @@
+---
+title: "ADR-001: Realm-per-Tenant vs. Attribute-Based Isolation in Keycloak"
+number: "ADR-001"
+status: "ACCEPTED"
+date: "2023-03-15"
+deciders: "Platform team"
+context: "Multi-tenant identity platform serving enterprise clients with strict data isolation and compliance requirements"
+decision: "Use a dedicated Keycloak realm per tenant rather than attribute-based isolation within a shared realm."
+tradeoffAccepted: "Realm count grows linearly with tenants; accepted because isolation compliance value exceeds operational cost up to ~50 tenants."
+---
+
+## Status
+
+**ACCEPTED** — implemented in production March 2023. Reviewed after 12 months in operation; decision stands.
+
+---
+
+## Context
+
+The identity platform serves multiple enterprise tenants, each with distinct users, roles, and external identity providers. Before implementation, two isolation approaches were evaluated: realm-per-tenant (Keycloak's native multi-tenancy model) and attribute-based isolation within a single shared realm.
+
+Enterprise client SLAs included an explicit data isolation clause: "No user credential data, session data, or claims from Tenant A may be accessible or derivable by any user or system acting on behalf of Tenant B." This is a compliance requirement, not an architectural preference.
+
+Keycloak realms are the coarsest isolation boundary in Keycloak's data model. Each realm has its own:
+- User database partition (separate Hibernate entity context)
+- Session store namespace in the distributed cache
+- OAuth2 client registry
+- Identity provider configuration
+- Role and group hierarchy
+
+Attribute-based isolation within a single realm requires custom SPI enforcement — Keycloak's built-in RBAC does not prevent cross-tenant attribute access at the data layer without explicit checks in every query path.
+
+---
+
+## Decision
+
+**Use a dedicated Keycloak realm per tenant.**
+
+Each tenant onboarding provisions a new Keycloak realm named `tenant-{tenantId}` with a standard configuration baseline (applied via Admin CLI scripts). The realm name encodes the tenant ID for audit trail correlation.
+
+---
+
+## Consequences
+
+**Positive:**
+- Isolation is enforced at the Keycloak data model level — no custom SPI required to prevent cross-tenant data access
+- Realm-scoped events provide built-in audit correlation — every auth event includes the realm ID
+- Per-tenant client, IDP, and role configuration without coordination risk between tenants
+- Auditors can verify isolation by inspecting Keycloak's realm model, not custom code
+
+**Negative:**
+- Realm count grows linearly with tenant count — at 50 tenants, the Keycloak admin surface increases proportionally
+- Cross-realm SSO (a single user spanning multiple tenants) requires explicit identity brokering between realms
+- Each new tenant requires a provisioning step — not instant self-service without automation
+
+**Risks accepted:**
+- Realm name convention (`tenant-{id}`) leaks internal tenant IDs into OAuth2 issuer URLs. Planned mitigation: tenant registry with opaque slug mapping (tracked in backlog).
+- Manual realm provisioning at scale is a reliability risk. Mitigation: Terraform Keycloak provider pipeline (in progress).
+
+---
+
+## Alternatives Considered
+
+<TradeoffTable
+  title="Tenant Isolation Strategy"
+  options={[
+    {
+      option: "Realm-per-Tenant",
+      pros: [
+        "Data model-level isolation — no custom enforcement required",
+        "Realm-scoped sessions — independent cache namespace",
+        "Auditable without reading custom code"
+      ],
+      cons: [
+        "Realm count grows linearly",
+        "Cross-realm SSO requires brokering"
+      ],
+      status: "chosen",
+      rationale: "Hard isolation is a compliance requirement. Operational cost is manageable and bounded."
+    },
+    {
+      option: "Attribute-based isolation (shared realm)",
+      pros: [
+        "Single admin surface",
+        "Native cross-tenant SSO"
+      ],
+      cons: [
+        "Isolation enforced by custom SPI — misconfiguration leaks claims",
+        "Cannot prove isolation without auditing SPI code correctness"
+      ],
+      status: "rejected",
+      rationale: "Cross-tenant claim leakage risk is unacceptable. Isolation must be provable without trusting custom code."
+    }
+  ]}
+/>
+
+---
+
+## Implementation Notes
+
+Realm provisioning is currently performed via a Keycloak Admin CLI script that applies a standard realm template. The template includes:
+
+- Default token lifespans (access: 5min, refresh: 30min, SSO session: 30min)
+- Audit event listener SPI registered by default
+- Standard client scopes (`openid`, `profile`, `email`, `roles`)
+- Empty IDP list (tenant-specific IDPs added during onboarding)
+
+Future state: Terraform `mrparkers/keycloak` provider with realm config stored in Git. Each tenant's realm config is a Terraform workspace; changes go through PR review.
+
+---
+
+## Review Date
+
+**March 2025** — Review if tenant count exceeds 30 or if a cross-realm SSO requirement emerges. At 50+ tenants, the operational model must shift to full GitOps realm provisioning.

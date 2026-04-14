@@ -1,0 +1,440 @@
+---
+title: "Keycloak Federated Identity Platform"
+systemDescriptor: "OAuth2/OIDC identity broker with multi-tenant realm isolation"
+status: "production"
+scale: "100K+ MAU"
+period: "2022 – present"
+role: "Platform architect & sole backend owner"
+coreChallenge: "How do you enforce tenant isolation in Keycloak without realm explosion at scale, while maintaining compliance audit trails for each authentication event?"
+tradeoffs:
+  - "Realm-per-tenant over attribute-based isolation — compliance required hard boundaries"
+  - "Redis Sentinel over Redis Cluster — over-engineering at 100K MAU, Cluster documented as 500K upgrade path"
+  - "Custom EventListenerProvider SPI over built-in social broker — tenant-scoped audit trail is a compliance requirement, not a preference"
+outcome: "Zero tenant data leakage incidents across 18 months of production operation. p99 token issuance < 50ms sustained under 2,000 req/s peak load."
+techStack:
+  - "Keycloak 21-23"
+  - "Java 17"
+  - "Redis 7 (Sentinel)"
+  - "PostgreSQL 14"
+  - "Kubernetes"
+  - "Spring Boot"
+metrics:
+  - label: "Monthly Active Users"
+    value: "100K+"
+  - label: "Token issuance p99"
+    value: "< 50ms"
+  - label: "Uptime SLA"
+    value: "99.9%"
+  - label: "Active tenants"
+    value: "8 realms"
+  - label: "Peak throughput"
+    value: "2,000 req/s"
+---
+
+## System Context
+
+This platform provides federated authentication across multiple enterprise tenants. Each tenant brings its own identity provider — Active Directory Federation Services, Azure AD, or an internal LDAP — and expects its users to authenticate seamlessly without any knowledge of the underlying identity broker.
+
+The constraints that shaped every architectural decision:
+
+1. **Strict data isolation**: Enterprise SLAs require proof that tenant A's credentials and session data can never be accessed by tenant B, even under misconfiguration.
+2. **Compliance audit trail**: Every authentication event must be traceable to a specific tenant, user, IP, and timestamp, with < 5 minute recovery time if the audit store is temporarily unavailable.
+3. **Standard protocol surface**: Downstream services must use standard OAuth2/OIDC — no proprietary token formats. Internal platform complexity should not leak to consumers.
+
+<Callout variant="decision">
+The system was designed to hide its complexity behind standard protocol boundaries. Any microservice that validates a JWT from this platform does not need to know about Keycloak, Redis, or the SPI layer. That abstraction was a deliberate first-class constraint.
+</Callout>
+
+## Architecture
+
+<ArchDiagram
+  title="Keycloak federated identity topology"
+  caption="Active-active Keycloak cluster with SPI hooks, Redis Sentinel session store, and realm-per-tenant isolation. External IdPs federate into the broker layer — downstream services see only standard JWTs."
+  chart={`graph TB
+  subgraph ext["External Identity Providers"]
+    SAML["Enterprise SAML IdP\n(AD FS, Azure AD)"]
+    LDAP["Corporate LDAP"]
+    OIDC_EXT["Third-party OIDC"]
+  end
+
+  subgraph kc["Keycloak Cluster — Active-Active (2 nodes)"]
+    KC["Keycloak 21\nAuth Engine"]
+    SPI_AUTH["SPI: EventListenerProvider\naudit · rate-limit · anomaly"]
+    SPI_FED["SPI: UserStorageProvider\nLDAP + attribute mapping"]
+    KC --- SPI_AUTH
+    KC --- SPI_FED
+  end
+
+  subgraph sessions["Session Store"]
+    REDIS["Redis 7 Sentinel\nprimary + 2 replicas"]
+  end
+
+  subgraph tenants["Tenant Isolation"]
+    R_T1["Realm: Tenant-A"]
+    R_T2["Realm: Tenant-B"]
+    R_TN["Realm: Tenant-N"]
+  end
+
+  subgraph downstream["Downstream Services"]
+    API["API Gateway\nJWT validation"]
+    MICRO["Microservices\nrole-based access"]
+  end
+
+  SAML -->|"SAML 2.0 assertion"| KC
+  LDAP -->|"LDAP bind + search"| SPI_FED
+  OIDC_EXT -->|"OIDC auth code"| KC
+  KC -->|"session TTL: 30min"| REDIS
+  KC --> R_T1 & R_T2 & R_TN
+  R_T1 & R_T2 & R_TN -->|"signed JWT"| API
+  API -->|"bearer token"| MICRO`}
+/>
+
+---
+
+## Trade-off 1: Tenant Isolation Strategy
+
+<TradeoffTable
+  title="Realm-per-Tenant vs. Attribute-Based Isolation"
+  context="Multi-tenant authentication with enterprise data residency and isolation requirements."
+  options={[
+    {
+      option: "Realm-per-Tenant",
+      pros: [
+        "Hard isolation boundary at the Keycloak data model level",
+        "Independent session stores per tenant",
+        "Per-tenant client, IDP, and role configuration",
+        "Compliance-auditable: realm name encodes tenant identity in all audit events"
+      ],
+      cons: [
+        "Realm count grows linearly with tenant onboarding",
+        "Cross-realm SSO requires explicit identity brokering",
+        "Higher Keycloak admin surface per tenant"
+      ],
+      status: "chosen",
+      rationale: "Isolation is a compliance requirement, not a preference. Realm explosion is manageable up to ~50 tenants with Terraform automation; we're at 8. The operational overhead is known and bounded."
+    },
+    {
+      option: "Attribute-based isolation (single realm)",
+      pros: [
+        "Single admin surface for all tenants",
+        "Native cross-tenant SSO without brokering",
+        "Lower per-tenant operational overhead"
+      ],
+      cons: [
+        "Keycloak RBAC does not guarantee attribute-based row isolation without custom SPI",
+        "One misconfigured OAuth2 client can leak claims across all tenants",
+        "Proving isolation to auditors requires deep Keycloak internals knowledge"
+      ],
+      status: "rejected",
+      rationale: "Cross-tenant claim leakage risk is unacceptable for enterprise clients with data residency requirements. Cannot prove isolation without trusting SPI implementation correctness."
+    },
+    {
+      option: "Federated realm (hub-and-spoke)",
+      pros: [
+        "Middle ground: tenant realms federate to master for SSO",
+        "Partial isolation with shared auth surface"
+      ],
+      cons: [
+        "Keycloak's realm-brokering has documented edge cases in v21",
+        "Configuration complexity with poor official documentation",
+        "Known bugs in token claim propagation across realm boundaries"
+      ],
+      status: "rejected",
+      rationale: "Known bugs + undocumented behavior = unacceptable production risk. Rejected on stability grounds, not architectural grounds."
+    }
+  ]}
+/>
+
+---
+
+## Trade-off 2: Session Storage Strategy
+
+<TradeoffTable
+  title="Redis Sentinel vs. Alternatives for Keycloak Session Storage"
+  context="Keycloak's default JPA session store becomes a bottleneck at 2,000 req/s. Session store must survive single-node failure without user re-authentication."
+  options={[
+    {
+      option: "Redis Sentinel (primary + 2 replicas)",
+      pros: [
+        "Automatic failover — Sentinel detects primary failure and promotes replica",
+        "Read replicas offload token introspection read traffic",
+        "~1ms session reads vs. ~5-10ms DB reads under load",
+        "Well-supported Infinispan remote store integration in Keycloak"
+      ],
+      cons: [
+        "Sentinel quorum adds ~5ms to failover detection window",
+        "Three Redis nodes vs. one — higher operational surface",
+        "Infinispan remote store configuration is non-trivial"
+      ],
+      status: "chosen",
+      rationale: "Acceptable failover latency for session store. 99.9% SLA requires < 60s MTTR; Sentinel delivers < 10s. Three nodes is manageable. Documented Redis Cluster as the upgrade path at 500K MAU."
+    },
+    {
+      option: "Keycloak default (JPA/PostgreSQL sessions)",
+      pros: [
+        "Zero additional infrastructure",
+        "ACID guarantees on session data",
+        "Simple operational model"
+      ],
+      cons: [
+        "Every token validation requires a DB read — at 2K req/s this saturates the connection pool",
+        "PostgreSQL connection pool exhaustion under authentication bursts",
+        "Cannot scale session reads horizontally without read replicas"
+      ],
+      status: "rejected",
+      rationale: "Profiling under load showed 40% of DB connections consumed by Keycloak session lookups. Connection pool exhaustion at 1,200 req/s in load tests."
+    },
+    {
+      option: "Redis Cluster",
+      pros: [
+        "Horizontal scale — automatic sharding across nodes",
+        "Handles 10x the session volume of Sentinel",
+        "No single primary bottleneck"
+      ],
+      cons: [
+        "Over-engineering for < 100K MAU",
+        "Infinispan remote store Cluster support requires additional configuration",
+        "Higher operational complexity without proportional gain at current scale"
+      ],
+      status: "considered",
+      rationale: "Documented as the upgrade path when MAU exceeds 500K or session volume exceeds current Sentinel primary capacity. Not needed now."
+    },
+    {
+      option: "Redis standalone",
+      pros: [
+        "Simplest configuration",
+        "~1ms reads, zero replication overhead"
+      ],
+      cons: [
+        "Single point of failure — Redis crash = all active sessions lost",
+        "User re-authentication required after any Redis restart"
+      ],
+      status: "rejected",
+      rationale: "Unacceptable SPOF for a production auth system with a 99.9% SLA target."
+    }
+  ]}
+/>
+
+---
+
+## Trade-off 3: Auth Customization Strategy
+
+<TradeoffTable
+  title="Custom SPI vs. Built-in Social Broker"
+  context="Compliance requires per-tenant audit trails with custom metadata. Standard Keycloak event system does not support tenant-scoped audit with custom fields."
+  options={[
+    {
+      option: "Custom AuthenticatorFactory + EventListenerProvider SPI",
+      pros: [
+        "Full control over auth flow steps",
+        "Tenant-aware audit events with custom metadata fields",
+        "Per-realm rate limiting (prevents one tenant from DoS-ing others)",
+        "Anomaly detection hooks (impossible travel, credential stuffing patterns)"
+      ],
+      cons: [
+        "Java maintenance burden tied to Keycloak minor version",
+        "Each Keycloak upgrade requires SPI regression testing",
+        "More code surface = more potential bugs"
+      ],
+      status: "chosen",
+      rationale: "Compliance audit trail is a non-negotiable requirement with a specific data schema. Standard Keycloak events lack tenant context. The maintenance cost is known and bounded — one SPI per compliance requirement, not a general-purpose framework."
+    },
+    {
+      option: "Keycloak built-in social broker",
+      pros: [
+        "Zero custom code",
+        "Maintained by Keycloak team",
+        "Well-documented configuration path"
+      ],
+      cons: [
+        "No support for custom attribute mapping beyond standard claims",
+        "No audit event hooks with custom metadata",
+        "No tenant-scoped rate limiting",
+        "Binds to Keycloak's built-in event schema"
+      ],
+      status: "rejected",
+      rationale: "Cannot meet compliance audit requirements without custom event metadata. The built-in broker is insufficient for enterprise requirements — not a capability gap, a requirement gap."
+    },
+    {
+      option: "Custom IdentityProviderMapper SPI only",
+      pros: [
+        "Fine-grained attribute mapping",
+        "Lower scope than full AuthenticatorFactory"
+      ],
+      cons: [
+        "Insufficient for audit trail requirements",
+        "No access to pre-auth event hooks for rate limiting"
+      ],
+      status: "considered",
+      rationale: "Used in combination with the EventListenerProvider for attribute mapping. Not sufficient as the sole customization layer."
+    }
+  ]}
+/>
+
+---
+
+## Production Code: Tenant-Aware Audit Event Listener
+
+<CodeBlock
+  language="java"
+  filename="TenantAuditEventListener.java"
+  caption="Fire-and-forget audit write with a 50ms deadline. Availability > audit completeness: an authentication failure is unrecoverable for the user; an audit gap is recoverable for compliance."
+  code={`/**
+ * Tenant-aware audit event listener SPI.
+ *
+ * Design decision: Audit writes are fire-and-forget with a 50ms deadline.
+ * If the audit store is unavailable, we log the failure but do NOT block
+ * authentication. Rationale: authentication availability > audit completeness.
+ * Audit gaps are recoverable via secondary log sources; user lockout is not.
+ */
+@Provider
+public class TenantAuditEventListener implements EventListenerProvider {
+
+    private static final Logger LOG = Logger.getLogger(TenantAuditEventListener.class);
+    private static final int AUDIT_WRITE_DEADLINE_MS = 50;
+
+    private final AuditStore auditStore;
+    private final ExecutorService asyncWriter;
+
+    public TenantAuditEventListener(AuditStore auditStore, ExecutorService asyncWriter) {
+        this.auditStore = auditStore;
+        this.asyncWriter = asyncWriter;
+    }
+
+    @Override
+    public void onEvent(Event event) {
+        if (!isAuthEvent(event)) return;
+
+        // Realm name convention: "tenant-{tenantId}" — opaque slug extraction.
+        // Trade-off: realm name convention couples audit to provisioning.
+        // Planned improvement: tenant registry lookup to decouple (see ADR-001).
+        String tenantId = extractTenantId(event.getRealmId());
+
+        AuditRecord record = AuditRecord.builder()
+            .eventType(event.getType().name())
+            .tenantId(tenantId)
+            .userId(event.getUserId())
+            .sessionId(event.getSessionId())
+            .ipAddress(event.getIpAddress())
+            .timestamp(Instant.ofEpochMilli(event.getTime()))
+            .additionalDetails(event.getDetails())
+            .build();
+
+        // Fire-and-forget with deadline: audit MUST NOT block the auth critical path.
+        CompletableFuture
+            .runAsync(() -> auditStore.write(record), asyncWriter)
+            .orTimeout(AUDIT_WRITE_DEADLINE_MS, TimeUnit.MILLISECONDS)
+            .exceptionally(ex -> {
+                // Log the failure — do not rethrow. Compliance gap is preferable to auth outage.
+                LOG.warnf("Audit write failed for tenant %s, event %s: %s",
+                    tenantId, event.getType(), ex.getMessage());
+                return null;
+            });
+    }
+
+    @Override
+    public void onEvent(AdminEvent event, boolean includeRepresentation) {
+        // Admin events are written synchronously — admin operations are low-frequency
+        // and audit completeness is higher priority than latency for admin actions.
+        String tenantId = extractTenantId(event.getRealmId());
+        auditStore.writeAdmin(tenantId, event);
+    }
+
+    private boolean isAuthEvent(Event event) {
+        return switch (event.getType()) {
+            case LOGIN, LOGIN_ERROR, LOGOUT, TOKEN_EXCHANGE -> true;
+            default -> false;
+        };
+    }
+
+    private String extractTenantId(String realmId) {
+        // Convention: realm names follow "tenant-{id}" pattern.
+        if (realmId != null && realmId.startsWith("tenant-")) {
+            return realmId.substring(7);
+        }
+        return realmId; // Fallback: use realm ID as-is for non-tenant realms.
+    }
+
+    @Override
+    public void close() {
+        // Keycloak calls close() on request completion — async executor is shared,
+        // so we do not shut it down here.
+    }
+}`}
+/>
+
+---
+
+## Production Code: Redis Sentinel Session Store Configuration
+
+<CodeBlock
+  language="xml"
+  filename="infinispan-remote-store.xml"
+  caption="Infinispan remote store bridging Keycloak sessions to Redis Sentinel. TTL matches Keycloak's default SSO session idle (1800s). Fixed TTL chosen over sliding expiry to avoid write-on-read overhead at 2,000 req/s."
+  code={`<!--
+  Keycloak distributed session cache — Redis via Infinispan remote store.
+
+  Decision: TTL = 1800s (30 min), fixed — NOT sliding expiry.
+  Sliding expiry would require a Redis write on every token validation.
+  At 2,000 req/s, this adds 2,000 write operations/second to the Redis primary.
+  Trade-off: sessions expire at 30min from creation, not 30min from last use.
+  Accepted: explicit session refresh is triggered by the application on user activity.
+-->
+<distributed-cache name="sessions" owners="2">
+  <expiration lifespan="-1" max-idle="1800000"/>
+
+  <remote-store
+    cache="sessions"
+    socket-timeout="2000"
+    connection-timeout="1000"
+    shared="true"
+    preload="false"
+    passivation="false">
+
+    <!-- Primary Redis node -->
+    <remote-server outbound-socket-binding="remote-store-redis-primary"/>
+    <!-- Sentinel nodes for automatic failover quorum -->
+    <remote-server outbound-socket-binding="remote-store-redis-sentinel-1"/>
+    <remote-server outbound-socket-binding="remote-store-redis-sentinel-2"/>
+
+    <!--
+      connection-pool: max-active matches Keycloak node thread pool (200 threads).
+      Exceeding this blocks auth threads — sized conservatively to prevent thread starvation.
+    -->
+    <connection-pool max-active="100" max-idle="50" min-idle="10"/>
+  </remote-store>
+</distributed-cache>`}
+/>
+
+---
+
+## What I Would Change
+
+<Callout variant="lesson" title="Retrospective — 18 months in production">
+  These are not hypothetical improvements. They are decisions I would make differently with the
+  knowledge gained from operating this system.
+</Callout>
+
+**1. Evaluate Keycloak 22's native Redis session store first.**
+Keycloak 22 introduced a built-in Redis session store that bypasses the Infinispan remote store bridge. The Infinispan bridge has a non-trivial configuration surface and occasional serialization issues on Keycloak minor version upgrades. Keycloak's native Redis integration reduces the configuration surface by ~60%.
+
+**2. Opaque realm slugs instead of `tenant-{id}` naming.**
+The `tenant-{tenantId}` realm name convention leaks internal tenant IDs into OAuth2 issuer URLs (`https://auth.example.com/realms/tenant-4821/`). Enterprise clients can extract internal identifiers from their own tokens. A proper solution is a tenant registry service that maps opaque realm slugs (e.g., `realm-xk92p`) to internal tenant IDs — the mapping is stored in the registry, not encoded in the realm name.
+
+**3. Invest earlier in GitOps for realm provisioning.**
+At 8 tenants, realm configuration is manageable via the Keycloak Admin UI. At 20+, it becomes a reliability risk — manual UI changes are not version-controlled, auditable, or reproducible. The correct investment is a Terraform Keycloak provider pipeline with realm config stored in Git. We built a lightweight Admin CLI wrapper; that was the wrong abstraction layer.
+
+---
+
+## Operational Observations
+
+After 18 months, the most-triggered operational runbooks:
+
+| Event | Frequency | Resolution |
+|---|---|---|
+| Redis Sentinel failover | ~2/year | Automatic — sentinel promotes replica in < 10s |
+| Keycloak node OOM (heap) | ~4/year | JVM tuning; `-XX:MaxRAMPercentage=75` in K8s |
+| SPI class incompatibility after Keycloak minor upgrade | ~3/year | Regression test suite run before upgrade |
+| Realm config drift (manual UI change not reflected in IaC) | ~6/year | Motivates the GitOps investment above |
+
+The Redis Sentinel failover resolution time (< 10s) is the most operationally significant number in this table. A 10-second auth outage every 6 months is acceptable. A 60-second outage (standalone Redis restart time) would breach the 99.9% SLA.

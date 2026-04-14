@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --surface-0: 0 0% 100%;
+    --surface-1: 0 0% 97%;
+    --surface-2: 0 0% 94%;
+    --accent: 258 90% 66%;
+    --accent-muted: 258 60% 90%;
+  }
+
+  .dark {
+    --surface-0: 222 14% 8%;
+    --surface-1: 222 14% 11%;
+    --surface-2: 222 14% 15%;
+    --accent: 258 80% 72%;
+    --accent-muted: 258 40% 20%;
+  }
+
+  html {
+    /* Theme applied via CSS custom properties — no JS-driven flash of white. */
+    background-color: hsl(var(--surface-0));
+    color: theme('colors.zinc.900');
+  }
+
+  .dark html {
+    color: theme('colors.zinc.100');
+  }
+
+  * {
+    border-color: theme('colors.zinc.200');
+  }
+
+  .dark * {
+    border-color: theme('colors.zinc.800');
+  }
+}

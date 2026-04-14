@@ -1,0 +1,148 @@
+---
+title: "ADR-003: Custom AuthenticatorFactory SPI vs. Built-in Social Broker"
+number: "ADR-003"
+status: "ACCEPTED"
+date: "2023-04-10"
+deciders: "Platform team"
+context: "Enterprise compliance requires per-tenant audit trails with custom metadata fields not available in Keycloak's standard event schema"
+decision: "Implement a custom EventListenerProvider SPI and AuthenticatorFactory SPI rather than relying on Keycloak's built-in social identity broker."
+tradeoffAccepted: "Maintenance burden tied to Keycloak minor version upgrades; accepted because the compliance requirement cannot be met without custom event metadata."
+---
+
+## Status
+
+**ACCEPTED** — implemented April 2023. Three SPI upgrade cycles completed without breaking changes.
+
+---
+
+## Context
+
+Keycloak provides a built-in social broker that handles federation with external identity providers (SAML, OIDC, LDAP). For most deployments, this is sufficient. For this platform, it was not.
+
+Enterprise client onboarding contracts included an audit requirement with a specific data schema:
+
+```
+{
+  "eventType": "LOGIN",
+  "tenantId": "acme-corp",           // ← Not in Keycloak's standard event
+  "userId": "...",
+  "ipAddress": "...",
+  "timestamp": "...",
+  "riskScore": 0.12,                 // ← Computed by custom anomaly detection
+  "federatedProvider": "azure-ad"   // ← Keycloak includes IDP alias, not provider type
+}
+```
+
+Keycloak's built-in `EventListenerProvider` interface provides access to the standard event schema. `tenantId` is not a standard field — it must be derived from the realm name. `riskScore` requires a custom computation that runs during the auth flow. `federatedProvider` requires mapping from Keycloak's IDP alias to a canonical provider type.
+
+None of these fields are available in the standard event without custom SPI code.
+
+---
+
+## Decision
+
+**Implement two custom SPIs:**
+
+1. `TenantAuditEventListenerProvider` — extends `EventListenerProvider` to capture auth events with tenant context and write to the compliance audit store asynchronously
+2. `FederatedAuthenticator` — extends `AuthenticatorFactory` to inject a risk scoring step into the auth flow and enrich the session context with federation metadata
+
+The built-in social broker is still used for the OAuth2/OIDC protocol handling. The custom SPIs wrap it, adding the compliance layer on top.
+
+---
+
+## Consequences
+
+**Positive:**
+- Compliance audit requirement met with the exact data schema specified in client contracts
+- Per-realm rate limiting enforced at the authenticator level — one tenant's authentication burst cannot degrade others
+- Risk scoring integrated into the auth flow — high-risk logins can trigger step-up authentication without client-side changes
+- Audit writes are asynchronous with a deadline — the auth critical path is not blocked by audit store latency
+
+**Negative:**
+- Each Keycloak minor version upgrade requires SPI regression testing — Keycloak's SPI contracts are stable but not fully guaranteed across minor versions
+- Java maintenance burden — two SPI implementations to maintain vs. zero for built-in
+- SPIs run in the Keycloak JVM — a bug in the SPI can affect authentication for all tenants in the realm
+
+**Risks accepted:**
+- Keycloak upgrades may require SPI interface updates. Mitigation: SPI regression test suite runs before any Keycloak upgrade in a staging environment. Upgrade schedule: no Keycloak upgrade proceeds to production without a passing staging smoke test.
+
+---
+
+## Build vs. Buy Analysis
+
+The decision to build custom SPIs was not a preference for custom code. It was driven by a specific compliance requirement that cannot be met with off-the-shelf components.
+
+The correct framing is:
+
+> "Can we meet the compliance audit schema requirement using only built-in Keycloak components?"
+
+Answer: No. The `tenantId` field requires realm-to-tenant mapping logic. The `riskScore` field requires a custom computation. Neither is available in the standard event schema.
+
+The minimum viable custom code is:
+1. `EventListenerProvider` — ~150 lines for audit writing with tenant context
+2. `AuthenticatorFactory` — ~200 lines for risk scoring + session enrichment
+
+This is not a general-purpose auth framework. It is the minimum SPI code required to meet a specific compliance schema. The scope constraint is deliberate.
+
+---
+
+## Implementation Guard Rails
+
+To prevent SPI scope creep (a common failure mode for custom auth code):
+
+1. SPI code is in a separate Maven module — not in the main application codebase
+2. Each SPI method has a JavaDoc comment stating the compliance requirement it satisfies
+3. Any new field in the audit schema requires a compliance team sign-off before SPI changes are made
+4. The SPI module has 90%+ unit test coverage; integration tests run against a real Keycloak instance in CI
+
+---
+
+## Alternatives Considered
+
+<TradeoffTable
+  title="Auth Customization Strategy"
+  options={[
+    {
+      option: "Custom EventListenerProvider + AuthenticatorFactory SPI",
+      pros: [
+        "Compliance audit schema requirement met exactly",
+        "Tenant-scoped rate limiting",
+        "Risk scoring in auth flow"
+      ],
+      cons: [
+        "Java maintenance burden",
+        "SPI regression testing on Keycloak upgrades"
+      ],
+      status: "chosen",
+      rationale: "Only option that meets the compliance audit schema requirement."
+    },
+    {
+      option: "Keycloak built-in social broker only",
+      pros: ["Zero custom code", "Maintained by Keycloak team"],
+      cons: [
+        "Cannot produce tenantId field in audit events",
+        "Cannot inject risk scoring into auth flow",
+        "Compliance requirement unmet"
+      ],
+      status: "rejected",
+      rationale: "Compliance schema requirement cannot be met without custom event metadata."
+    },
+    {
+      option: "Post-hoc audit enrichment (ETL from Keycloak logs)",
+      pros: ["No SPI code", "Non-invasive"],
+      cons: [
+        "Enrichment runs after the auth event — audit store is eventually consistent",
+        "riskScore cannot be computed post-hoc (requires auth-flow context)",
+        "Compliance team rejected eventually-consistent audit records"
+      ],
+      status: "rejected",
+      rationale: "Compliance team requires real-time audit records, not eventual consistency. Risk scoring requires auth flow context not available post-hoc."
+    }
+  ]}
+/>
+
+---
+
+## Review Date
+
+**April 2025** — Review if Keycloak introduces built-in support for custom event metadata fields (tracked in their GitHub issues). If upstream support lands, evaluate migrating to built-in to reduce maintenance surface.

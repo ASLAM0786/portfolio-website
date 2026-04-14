@@ -1,0 +1,125 @@
+---
+title: "ADR-002: Redis Sentinel vs. Redis Cluster for Session Storage at 100K MAU"
+number: "ADR-002"
+status: "ACCEPTED"
+date: "2023-02-20"
+deciders: "Platform team"
+context: "Keycloak session storage under 2,000 req/s peak load — default JPA sessions saturate the PostgreSQL connection pool"
+decision: "Use Redis 7 in Sentinel mode (primary + 2 replicas) for Keycloak session storage via Infinispan remote store."
+tradeoffAccepted: "Fixed 30-min session TTL (not sliding) to avoid write-on-read overhead; sessions expire from creation time, not last activity."
+---
+
+## Status
+
+**ACCEPTED** — implemented February 2023. Under active monitoring. Documented Redis Cluster as the upgrade path at 500K MAU.
+
+---
+
+## Context
+
+Keycloak's default session persistence uses JPA (Hibernate) writing session records to PostgreSQL. Under load testing at 1,200 req/s, we observed:
+
+- PostgreSQL connection pool (max 200) reaching 85% utilisation from Keycloak session queries alone
+- Session lookup latency increasing from ~5ms at 500 req/s to ~35ms at 1,200 req/s (linear degradation)
+- Pool exhaustion errors at 1,350 req/s, causing auth failures
+
+The system needed a session store that could handle 2,000 req/s sustained with headroom for 3x burst, survive single-node failure without session loss (which forces user re-authentication), and integrate with Keycloak's Infinispan distributed cache layer.
+
+---
+
+## Decision
+
+**Use Redis 7 in Sentinel mode** (1 primary + 2 replicas + 3 Sentinel processes) as the Keycloak session store via Infinispan's `remote-store` extension.
+
+Session TTL is set to 1800 seconds (30 minutes), fixed — not sliding. This decision is documented separately below.
+
+---
+
+## Consequences
+
+**Positive:**
+- Session reads at ~1ms vs. ~5-10ms for PostgreSQL under equivalent load
+- PostgreSQL connection pool freed for application data queries — session queries removed entirely
+- Sentinel automatic failover: primary failure detected in < 10s, replica promoted without manual intervention
+- Redis read replicas can absorb token introspection read traffic independent of the primary write path
+
+**Negative:**
+- Three additional infrastructure components (Redis primary + 2 replicas) plus 3 Sentinel processes
+- Infinispan remote store configuration is non-trivial — requires understanding Keycloak's internal cache topology
+- Sentinel failover window (~5-10s) means brief authentication latency spikes during node failure
+
+**Risks accepted:**
+- Data loss during Sentinel failover (writes to primary not yet replicated to replica). In practice: < 1s of session writes lost during failover. Users with sessions written in that window will need to re-authenticate. Acceptable given the SLA and failure frequency (~2/year).
+
+---
+
+## Fixed TTL Decision
+
+The session TTL is configured as fixed (`lifespan: -1, max-idle: 1800000ms`) rather than sliding.
+
+Sliding TTL would extend the session expiry on each token validation — meaning every token validation would trigger a Redis EXPIRE update. At 2,000 req/s, this adds 2,000 write operations per second to the Redis primary — a 20x increase in write load for what is conceptually a read operation.
+
+**Trade-off accepted:** Sessions expire 30 minutes from creation, not 30 minutes from last use. For users with active sessions approaching the 30-minute mark, the application layer triggers an explicit refresh. This is a known pattern in OAuth2 token management — the access token refresh flow handles it transparently.
+
+---
+
+## Scale Thresholds
+
+| MAU | Projected peak req/s | Recommended store |
+|---|---|---|
+| < 100K (current) | 2,000 | Redis Sentinel |
+| 100K – 500K | 2,000 – 10,000 | Redis Sentinel + read replica scaling |
+| 500K+ | 10,000+ | Redis Cluster (automatic sharding) |
+
+Redis Cluster at 500K MAU is documented here to make the upgrade path explicit — not to justify current complexity.
+
+---
+
+## Alternatives Considered
+
+<TradeoffTable
+  title="Session Storage Strategy"
+  options={[
+    {
+      option: "Redis Sentinel (chosen)",
+      pros: [
+        "Automatic failover < 10s",
+        "~1ms session reads",
+        "Read replicas for introspection traffic"
+      ],
+      cons: [
+        "3 nodes + 3 Sentinel processes",
+        "Brief failover window (~5-10s)"
+      ],
+      status: "chosen",
+      rationale: "Meets SLA, appropriate for current scale, upgrade path documented."
+    },
+    {
+      option: "Redis standalone",
+      pros: ["Simplest configuration", "Zero replication lag"],
+      cons: ["Single point of failure", "All sessions lost on restart"],
+      status: "rejected",
+      rationale: "Unacceptable SPOF — Redis crash forces all 100K MAU to re-authenticate."
+    },
+    {
+      option: "Redis Cluster",
+      pros: ["Horizontal scale", "No single primary bottleneck"],
+      cons: ["Over-engineering at 100K MAU", "Higher configuration complexity"],
+      status: "considered",
+      rationale: "Correct choice at 500K+ MAU. Premature at current scale."
+    },
+    {
+      option: "Keycloak default (JPA/PostgreSQL)",
+      pros: ["Zero additional infrastructure", "ACID guarantees"],
+      cons: ["Pool exhaustion at 1,350 req/s observed in load tests", "Scales poorly"],
+      status: "rejected",
+      rationale: "Load test data shows unacceptable degradation at target throughput."
+    }
+  ]}
+/>
+
+---
+
+## Review Date
+
+**February 2025** — Review if MAU growth trend projects > 300K within 12 months. Begin Redis Cluster migration planning at that threshold to avoid an emergency migration under traffic pressure.
